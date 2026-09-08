@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -96,23 +97,83 @@ def _headers() -> Dict[str, str]:
     }
 
 
-def _request_with_retry(method: str, url: str, max_retries: int = 5, **kwargs) -> requests.Response:
-    """Send an HTTP request with automatic retry on 429 (rate-limit)."""
+# Transport-level faults worth another attempt. requests raises these instead
+# of returning a response, so the 429 handler below never sees them: a single
+# ConnectTimeout to smyle-bv.myshopify.com used to abort whichever caller was
+# unlucky (it took out the TikTok to-ship sync on 2026-09-08).
+_TRANSIENT_EXC = (
+    requests.exceptions.ConnectionError,   # includes ConnectTimeout
+    requests.exceptions.Timeout,           # read timeout
+    requests.exceptions.ChunkedEncodingError,
+)
+_RETRY_STATUS = (500, 502, 503, 504)   # 429 is handled separately (Retry-After)
+_CONNECT_TIMEOUT = 15                  # seconds allowed just to open the socket
+
+
+def _split_timeout(timeout):
+    """Give the connect phase its own short cap.
+
+    A scalar requests timeout covers connect AND read, so a stalled connect can
+    eat the caller's whole budget before anything is retried. Keep the caller's
+    value for the read and cap the connect at _CONNECT_TIMEOUT.
+    """
+    if timeout is None or isinstance(timeout, tuple):
+        return timeout
+    return (min(_CONNECT_TIMEOUT, timeout), timeout)
+
+
+def _is_mutation(query: str) -> bool:
+    """True when a GraphQL document contains a mutation operation.
+
+    A mutation must not be replayed after the request has already gone out —
+    the server may have applied it (a duplicate fulfillmentCreate, say) and
+    only the reply got lost. Failures that prove the request never landed
+    (connect timeout, 429) are still retried for mutations too.
+    """
+    return re.search(r"(?m)^\s*mutation\b", query) is not None
+
+
+def _request_with_retry(method: str, url: str, max_retries: int = 5,
+                        replay_safe: bool = True, **kwargs) -> requests.Response:
+    """Send an HTTP request, retrying rate-limits and transient network faults.
+
+    Retried with exponential backoff: 429 (honouring Retry-After), Shopify 5xx,
+    and the transport errors in _TRANSIENT_EXC. When replay_safe is False only
+    failures that cannot have reached Shopify are retried — see _is_mutation.
+    """
+    kwargs["timeout"] = _split_timeout(kwargs.get("timeout"))
+    endpoint = url.split("?")[0]
     for attempt in range(max_retries + 1):
-        resp = requests.request(method, url, **kwargs)
-        if resp.status_code != 429:
-            return resp
+        last = attempt == max_retries
+        try:
+            resp = requests.request(method, url, **kwargs)
+        except _TRANSIENT_EXC as exc:
+            # A connect timeout never reached Shopify, so it is replayable even
+            # for a mutation; anything else may have been applied server-side.
+            safe = replay_safe or isinstance(exc, requests.exceptions.ConnectTimeout)
+            if last or not safe:
+                raise
+            reason = f"{type(exc).__name__}: {str(exc)[:120]}"
+            wait = min(2 * (2 ** attempt), 60.0)
+        else:
+            if resp.status_code == 429:
+                pass                                  # never applied — always retry
+            elif resp.status_code in _RETRY_STATUS and replay_safe:
+                pass
+            else:
+                return resp
+            if last:
+                resp.raise_for_status()
+                return resp
+            reason = f"HTTP {resp.status_code}"
+            wait = float(resp.headers.get("Retry-After", 2 * (2 ** attempt)))
 
-        if attempt == max_retries:
-            resp.raise_for_status()
-
-        retry_after = float(resp.headers.get("Retry-After", 2 * (2 ** attempt)))
         log.warning(
-            "Shopify 429 on %s %s — retrying in %.1fs (attempt %d/%d)",
-            method.upper(), url.split("?")[0], retry_after, attempt + 1, max_retries,
+            "Shopify %s %s failed (%s) — retrying in %.1fs (attempt %d/%d)",
+            method.upper(), endpoint, reason, wait, attempt + 1, max_retries,
         )
-        time.sleep(retry_after)
-    return resp  # unreachable, but keeps type checker happy
+        time.sleep(wait)
+    raise RuntimeError("unreachable")  # keeps type checkers happy
 
 
 # Last reported leaky-bucket state, so bulk callers can pace themselves before
@@ -196,6 +257,7 @@ def graphql(query: str, variables: Optional[Dict[str, Any]] = None,
             json={"query": query, "variables": variables or {}},
             headers=_headers(),
             timeout=120,
+            replay_safe=not _is_mutation(query),
         )
         resp.raise_for_status()
         body = resp.json()

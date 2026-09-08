@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -37,6 +38,9 @@ SUP = ROOT / "supervisor"
 PY = ROOT / "venv" / "Scripts" / "python.exe"
 CLAUDE = Path(r"C:\Users\Administrator\AppData\Roaming\npm\claude.cmd")
 BACKUP_DIR = SUP / "backups"
+# Seconds to let a flaky network settle before re-running (overridable so the
+# selftest doesn't have to sit through the real pause).
+TRANSIENT_PAUSE = int(os.environ.get("SUPERVISOR_TRANSIENT_PAUSE", "120"))
 
 
 def log(msg):
@@ -194,6 +198,8 @@ def build_report(wf, run_log):
             parts.append(f":hourglass_flowing_sand: {c['pending']} not shipped yet")
         if "unmatched" in c:
             parts.append(f":grey_question: {c['unmatched']} unmatched")
+        if c.get("unknown", "0") != "0":
+            parts.append(f":warning: {c['unknown']} lookup failed (state unknown)")
         if parts:
             return out.name, " · ".join(parts)
 
@@ -251,6 +257,32 @@ def summarize_issues(run_log, max_types=3):
     return bullets(errs, max_types), sum(warns.values()), bullets(warns, max_types)
 
 
+ATTEMPT_BANNER = "===== supervisor attempt "
+
+
+def _last_attempt_text(run_log):
+    """Just the newest attempt's section of the log.
+
+    run_log is appended to across attempts, so classifying a failure from the
+    whole file would keep matching attempt 1's symptoms after a retry failed
+    for a different reason.
+    """
+    text = Path(run_log).read_text(encoding="utf-8", errors="replace")
+    return text.rsplit(ATTEMPT_BANNER, 1)[-1]
+
+
+def transient_failure(wf, run_log):
+    """If the failure is an outside service being unreachable rather than a code
+    bug, return the matched marker; else None.
+
+    These are worth simply re-running: sending the fix agent at a working
+    script because Shopify's edge dropped one TCP connect only risks breaking
+    something that was fine.
+    """
+    text = _last_attempt_text(run_log)
+    return next((m for m in wf.get("transient_markers", []) if m in text), None)
+
+
 def login_required(wf, run_log):
     """If the failure is an expired/missing login (not a code bug), return the
     help text to show the human; else None."""
@@ -291,12 +323,15 @@ def main():
     run_log.parent.mkdir(parents=True, exist_ok=True)
 
     max_fix = int(wf.get("max_fix_attempts", 1))
+    max_transient = int(wf.get("max_transient_retries", 1))
     start = now_hm()
     fix_note = None
     backup = None
     rc = timed_out = None
 
     attempt = 1
+    fix_attempts = 0
+    transient_retries = 0
     while True:
         rc, timed_out = run_workflow(wf, run_log, attempt)
         if succeeded(wf, run_log, rc, timed_out):
@@ -352,8 +387,35 @@ def main():
             ]), ping=True)
             sys.exit(1)
 
-        # Only auto-fix genuine crashes (not timeouts), within the budget.
-        if not timed_out and attempt <= max_fix:
+        # An outside service being unreachable is not a code bug — re-run the
+        # workflow after a pause instead of letting the fix agent edit it.
+        marker = transient_failure(wf, run_log)
+        if marker and transient_retries < max_transient:
+            transient_retries += 1
+            log(f"Transient failure ('{marker}') — waiting {TRANSIENT_PAUSE}s and "
+                f"re-running ({transient_retries}/{max_transient}), no code change.")
+            time.sleep(TRANSIENT_PAUSE)
+            attempt += 1
+            continue
+        if marker:
+            end = now_hm()
+            send("\n".join([
+                f"*{name}*",
+                ":satellite_antenna: FAILED — an outside service was unreachable"
+                + (f" (after {attempt} attempts)" if attempt > 1 else ""),
+                f":x: {reason}",
+                ":information_source: Not a code bug, so nothing was changed. "
+                "The run will be retried on its next schedule.",
+                f":paperclip: Log: `{run_log}`",
+                f"_Ran {start}–{end}_",
+            ]), ping=True)
+            sys.exit(1)
+
+        # Only auto-fix genuine crashes (not timeouts), within the budget. The
+        # budget is its own counter, not `attempt` — a transient retry above
+        # also bumps `attempt` and must not eat the fix allowance.
+        if not timed_out and fix_attempts < max_fix:
+            fix_attempts += 1
             fix_note, backup = run_fix_agent(wf, run_log)
             if fix_note:
                 attempt += 1

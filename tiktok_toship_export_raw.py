@@ -46,7 +46,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from selenium.common.exceptions import WebDriverException
+from selenium.common.exceptions import TimeoutException, WebDriverException
+from urllib3.exceptions import ReadTimeoutError
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 
 from browser_manager import BrowserManager
@@ -80,6 +82,8 @@ def tiktok_provider(shipper):
 LOGIN_TIMEOUT = 600          # max seconds to wait for manual login
 EXPORT_READY_TIMEOUT = 360   # max seconds to wait for TikTok to generate the report
 DOWNLOAD_TIMEOUT = 120       # max seconds to wait for the file to land on disk
+NO_ORDERS = "__no_orders__"  # run_export() sentinel: nothing awaiting shipment
+PAGE_LOAD_TIMEOUT = 60       # max seconds Chrome may spend loading one page
 
 log = logging.getLogger("tiktok_toship")
 
@@ -134,13 +138,90 @@ def wait_for(driver, xpath, timeout, what):
     raise TimeoutError(f"Timed out waiting for {what}")
 
 
-def js_click(driver, el):
-    """Click via JS — immune to overlay/scroll interception in the drawer."""
-    driver.execute_script("arguments[0].scrollIntoView({block:'center'}); arguments[0].click();", el)
+def js_click(driver, el, scroll=True):
+    """Click via JS — immune to overlay/scroll interception in the drawer.
+
+    scroll=False when the element only exists while something is hovered:
+    scrolling moves the page out from under the pointer, which drops the hover
+    and can take the element back out of the DOM before the click lands.
+    """
+    if scroll:
+        driver.execute_script(
+            "arguments[0].scrollIntoView({block:'center'}); arguments[0].click();", el)
+    else:
+        driver.execute_script("arguments[0].click();", el)
+
+
+def real_hover(driver, el):
+    """Hover `el` with a GENUINE pointer event.
+
+    Seller Center reveals a row's action buttons (among them "Add tracking
+    info") only while that row is hovered, and the reveal is driven by real
+    pointer state. Synthetic MouseEvents dispatched from JS do NOT produce it —
+    CSS :hover ignores untrusted events. Verified against the live page: a
+    three-phase probe of the To-ship row found no such button before hovering,
+    still none after dispatching mouseover/mouseenter/mousemove, and the button
+    present immediately after a CDP pointer move.
+
+    That is why this must go through CDP (or the Actions API) rather than
+    execute_script — a JS "hover" silently does nothing and the row looks like
+    an order in a non-addable state.
+    """
+    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
+    time.sleep(1)
+    x, y = driver.execute_script(
+        "var b = arguments[0].getBoundingClientRect();"
+        "return [b.left + b.width / 2, b.top + b.height / 2];",
+        el,
+    )
+    try:
+        driver.execute_cdp_cmd(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseMoved", "x": x, "y": y, "buttons": 0},
+        )
+        return
+    except WebDriverException as exc:
+        log.warning("CDP hover failed (%s) — falling back to the Actions API.", exc)
+    try:
+        ActionChains(driver).move_to_element(el).perform()
+    except WebDriverException as exc:
+        log.warning("Actions-API hover also failed: %s", exc)
+
+
+def navigate(driver, url, attempts=3):
+    """driver.get() with a page-load cap and retry.
+
+    Chrome has no page-load timeout by default, so a TikTok page that stalls on
+    a slow tracker/resource keeps the get() open until Selenium's own 120s HTTP
+    read timeout to ChromeDriver fires — that raises urllib3 ReadTimeoutError
+    and kills the whole run. Cap the load below that, stop the stalled load and
+    retry; the DOM we need is normally already rendered.
+    """
+    try:
+        driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT)
+    except (TimeoutException, WebDriverException, ReadTimeoutError):
+        # Chrome busy with a previous stalled load — the cap is already set from
+        # an earlier navigate(); don't let the bare SET_TIMEOUTS call kill the run.
+        log.warning("Could not set page-load timeout (browser busy) — continuing")
+    for attempt in range(1, attempts + 1):
+        try:
+            driver.get(url)
+            return
+        except (TimeoutException, ReadTimeoutError):
+            log.warning("Page load exceeded %ds (attempt %d/%d): %s",
+                        PAGE_LOAD_TIMEOUT, attempt, attempts, url)
+            try:
+                driver.execute_script("window.stop();")
+            except WebDriverException:
+                pass
+            if attempt == attempts:
+                log.warning("Continuing with whatever rendered for %s", url)
+                return
+            time.sleep(5)
 
 
 def ensure_logged_in(driver, headless):
-    driver.get(ORDERS_URL)
+    navigate(driver, ORDERS_URL)
     time.sleep(10)
     if "/account/login" not in driver.current_url:
         log.info("Already logged in to Seller Center.")
@@ -216,6 +297,14 @@ def run_export(driver):
         20,
         "'All orders awaiting shipping' option",
     )
+    # TikTok does not create an Export History row at all when the selected
+    # range holds no orders, so polling for a new report would just time out.
+    if find_visible(
+        driver,
+        "//*[contains(normalize-space(.), 'All orders awaiting shipping (0 order')]",
+    ):
+        log.info("No orders awaiting shipment — skipping the export.")
+        return NO_ORDERS
     js_click(driver, awaiting)
     log.info("Selected: All orders awaiting shipping")
 
@@ -338,7 +427,18 @@ def extract_orders(path):
 
 
 def match_orders_in_shopify(records):
-    """Phase 2: find each TikTok order in Shopify via its TikTokOrderID tag."""
+    """Phase 2: find each TikTok order in Shopify via its TikTokOrderID tag.
+
+    Returns (found, missing, errored). `missing` means Shopify answered and has
+    no such order; `errored` means the lookup never got an answer, which tells
+    us nothing about the order.
+
+    GOTCHA (2026-09-08): errored lookups used to be folded into `missing`. A
+    single ConnectTimeout to Shopify therefore rendered as "0 matched, 1 not
+    found" -> "No orders matched — nothing to look up" -> "Workflow completed
+    successfully", so an outage looked like a clean no-op run. Keep the two
+    apart; main() fails the run when anything errored.
+    """
     from services.shopify import client as shopify
 
     order_ids = list(dict.fromkeys(r["Order ID"] for r in records if r.get("Order ID")))
@@ -346,13 +446,14 @@ def match_orders_in_shopify(records):
     log.info("Looking up %d TikTok order ID(s) in Shopify by TikTokOrderID tag ...",
              len(order_ids))
 
-    found, missing = [], []
+    found, missing, errored = [], [], []
     for oid in order_ids:
         try:
             order = shopify.find_order_by_tiktok_id(oid)
         except Exception as exc:
-            log.error("  %s -> Shopify lookup failed: %s", oid, exc)
-            missing.append(oid)
+            log.error("  %s -> Shopify lookup failed (NOT the same as 'not in "
+                      "Shopify'): %s", oid, exc)
+            errored.append(oid)
             continue
         if order:
             found.append({"tiktok_id": oid, "shopify_order": order})
@@ -362,11 +463,14 @@ def match_orders_in_shopify(records):
             missing.append(oid)
             log.info("  %s -> NOT FOUND in Shopify", oid)
 
-    log.info("Result: %d matched in Shopify, %d not found (of %d).",
-             len(found), len(missing), len(order_ids))
+    log.info("Result: %d matched in Shopify, %d not found, %d lookup error(s) (of %d).",
+             len(found), len(missing), len(errored), len(order_ids))
     if missing:
         log.info("Not in Shopify (likely not synced yet): %s", ", ".join(missing))
-    return found, missing
+    if errored:
+        log.error("Shopify lookup ERRORED for %d order(s) — status unknown: %s",
+                  len(errored), ", ".join(errored))
+    return found, missing, errored
 
 
 # ===========================================================================
@@ -787,11 +891,21 @@ def fulfilment_lookup(driver, reference):
     return summary
 
 
-def log_fulfilment_result(tiktok_id, shopify_name, info):
-    """Log one consolidated end-summary block for an order."""
+def log_fulfilment_result(tiktok_id, shopify_name, info, lookup_errored=False):
+    """Log one consolidated end-summary block for an order.
+
+    info is None both when the portal has no such order and when the lookup
+    errored, so lookup_errored tells the two apart — build_toship_report.py
+    keys the Status column off these lines and must not call an outage
+    "not synced yet".
+    """
     log.info("-" * 60)
     log.info("TikTok order : %s", tiktok_id)
     log.info("Shopify order: %s", shopify_name)
+    if lookup_errored:
+        log.info("Fulfilment   : LOOKUP ERROR for reference %s — status unknown, "
+                 "will be retried on the next run", shopify_name)
+        return
     if not info:
         log.info("Fulfilment   : NOT FOUND for reference %s", shopify_name)
         return
@@ -840,6 +954,7 @@ def run_fulfilment_phase(driver, headless, found):
         log.info("Fulfilment lookups via my-fulfilment.com API (no browser).")
 
     results = []
+    errored = []
     try:
         for item in found:
             name = item["shopify_order"]["name"]
@@ -853,17 +968,35 @@ def run_fulfilment_phase(driver, headless, found):
                 if use_browser:
                     screenshot(driver, f"fulfilment_fail_{name.lstrip('#')}")
                 info = None
+                errored.append(name)
             results.append((item["tiktok_id"], name, info))
     finally:
         if not use_browser:
             close_fulfilment_client()
 
+    # A lookup that errored is NOT the same as "no tracking yet" — the portal
+    # never answered. Counting the two together made an outage read as a clean
+    # "nothing shipped yet" run; keep them apart (see match_orders_in_shopify).
+    if errored and len(errored) == len(results):
+        raise RuntimeError(
+            f"my-fulfilment.com lookup failed for all {len(errored)} order(s) "
+            "— the portal is unreachable or the session could not be renewed; "
+            "no tracking was uploaded. The next run retries them."
+        )
+
     shipped = sum(1 for _, _, info in results if info and info.get("shipped"))
+    unknown = len(errored)
     log_phase("FINAL SUMMARY")
-    log.info("%d order(s) processed: %d shipped (tracking found), %d not yet shipped/found.",
-             len(results), shipped, len(results) - shipped)
+    log.info("%d order(s) processed: %d shipped (tracking found), "
+             "%d not yet shipped/found, %d lookup error(s).",
+             len(results), shipped, len(results) - shipped - unknown, unknown)
+    if errored:
+        # Logged at ERROR so the supervisor's Slack report shows it even though
+        # the run itself continues for the orders that did resolve.
+        log.error("Fulfilment status UNKNOWN for %d order(s) (lookup errored, "
+                  "will be retried next run): %s", len(errored), ", ".join(errored))
     for tiktok_id, name, info in results:
-        log_fulfilment_result(tiktok_id, name, info)
+        log_fulfilment_result(tiktok_id, name, info, lookup_errored=name in errored)
     log.info("=" * 70)
     return results
 
@@ -1204,7 +1337,7 @@ def open_add_tracking(driver, order_id, known_orders=()):
 
     Returns True if we reached the Add tracking info page.
     """
-    driver.get(ORDERS_URL)
+    navigate(driver, ORDERS_URL)
     time.sleep(6)
 
     row = _find_order_row(driver, order_id)
@@ -1213,28 +1346,27 @@ def open_add_tracking(driver, order_id, known_orders=()):
         screenshot(driver, f"order_not_listed_{order_id}")
         return False
 
-    # The button only renders on row hover, so fire the hover first. It also
-    # sits next to a dropdown caret; take the button itself, not the caret.
-    driver.execute_script(
-        """
-        var row = arguments[0];
-        row.scrollIntoView({block: 'center'});
-        ['mouseover', 'mouseenter', 'mousemove'].forEach(function(t) {
-            row.dispatchEvent(new MouseEvent(t, {bubbles: true}));
-        });
-        """,
-        row,
-    )
-    time.sleep(1)
-
-    btn = _row_action_button(driver, row, "Add tracking info")
+    # The button only renders while the row is hovered, and only a real pointer
+    # event produces that (see real_hover). It also sits next to a dropdown
+    # caret; take the button itself, not the caret.
+    btn = None
+    for attempt in range(1, 4):
+        real_hover(driver, row)
+        time.sleep(2)
+        btn = _row_action_button(driver, row, "Add tracking info")
+        if btn is not None:
+            break
+        log.warning("'Add tracking info' not revealed for %s yet "
+                    "(hover attempt %d/3) — retrying.", order_id, attempt)
     if btn is None:
-        log.error("No 'Add tracking info' button in the row for %s "
-                  "(order may not be in an addable state).", order_id)
+        log.error("No 'Add tracking info' button in the row for %s even after "
+                  "hovering it (order may not be in an addable state).", order_id)
         screenshot(driver, f"no_add_tracking_btn_{order_id}")
         return False
 
-    js_click(driver, btn)
+    # Do not scroll here: that would move the row out from under the pointer,
+    # drop the hover, and take the button back out of the DOM before the click.
+    js_click(driver, btn, scroll=False)
     log.info("Clicked 'Add tracking info' for order %s", order_id)
     time.sleep(4)
 
@@ -1487,7 +1619,9 @@ def submit_tracking_via_ui(driver, shipments, dry_run=False):
              len(done & set(by_order)), len(shipments),
              " (DRY RUN — nothing was actually submitted)" if dry_run else "")
     if failed:
-        log.warning("Failed order(s): %s", ", ".join(failed))
+        # ERROR, not WARNING: the supervisor counts [ERROR] lines to decide
+        # whether a run was clean, and a non-submitted order is never benign.
+        log.error("Failed order(s): %s", ", ".join(failed))
     return not failed
 
 
@@ -1802,16 +1936,45 @@ def main():
         ensure_logged_in(driver, headless)
         log.info("On TikTok orders page.")
         previous_top = run_export(driver)
+        if previous_top is NO_ORDERS:
+            log_phase("FINAL SUMMARY")
+            log.info("No orders awaiting shipment — nothing to do today.")
+            log.info("")
+            log.info("Workflow completed successfully.")
+            return
         report_name = wait_for_new_report(driver, previous_top)
         csv_path = download_report(driver, report_name)
         records = extract_orders(csv_path)
-        found, _missing = match_orders_in_shopify(records)
+        found, _missing, errored = match_orders_in_shopify(records)
+        uploaded = None
         if found:
             results = run_fulfilment_phase(driver, headless, found)
-            run_upload_phase(driver, results)
-        else:
+            uploaded = run_upload_phase(driver, results)
+        elif not errored:
             log_phase("FINAL SUMMARY")
             log.info("No orders matched in Shopify — nothing to look up in fulfilment.")
+        # An errored lookup leaves those orders unprocessed, so the run is NOT a
+        # success even if the orders we did match went through. Fail loudly: the
+        # orders stay in TikTok's awaiting-shipment list and the next run (or a
+        # supervisor retry) picks them up.
+        if errored:
+            raise RuntimeError(
+                f"Shopify was unreachable for {len(errored)} of "
+                f"{len(errored) + len(found) + len(_missing)} order(s) "
+                f"({', '.join(errored)}) — those orders were skipped, so no "
+                "tracking could be uploaded for them. Nothing is lost: they "
+                "remain awaiting shipment and the next run retries them."
+            )
+        # submit_tracking_via_ui() returns False when an order could not be
+        # submitted (None means there was nothing to submit). Ignoring it is how
+        # "0/1 order(s) done" got reported as a successful run every day from
+        # 28-Aug to 31-Aug 2026 — the broken hover went unnoticed for four days.
+        if uploaded is False:
+            raise RuntimeError(
+                "Tracking could not be submitted to TikTok for every order — "
+                "see the 'Failed order(s)' line and screenshots above. The "
+                "orders stay in the awaiting-shipment list for the next run."
+            )
         log.info("")
         log.info("Workflow completed successfully.")
     except Exception:

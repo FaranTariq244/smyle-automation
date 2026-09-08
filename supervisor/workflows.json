@@ -37,6 +37,20 @@
     "what_it_does": "Dummy to validate the login-required Slack alert preempts auto-fix.",
     "known_issues": []
   },
+  "selftest_transient": {
+    "name": "Supervisor Self-Test (Transient)",
+    "script": "supervisor/selftest_transient_workflow.py",
+    "args": [],
+    "timeout_minutes": 3,
+    "success_markers": ["Workflow completed successfully"],
+    "report_builder": "",
+    "report_out": "",
+    "max_fix_attempts": 1,
+    "transient_markers": ["Max retries exceeded with url"],
+    "max_transient_retries": 1,
+    "what_it_does": "Dummy that fails once like a network blip, to validate the supervisor re-runs it instead of calling the fix agent.",
+    "known_issues": []
+  },
   "tiktok_toship": {
     "name": "TikTok To-Ship Tracking Sync",
     "script": "tiktok_toship_export_raw.py",
@@ -51,11 +65,21 @@
       "Manual login was not completed"
     ],
     "login_help": "TikTok Seller Center session has expired. On the server, run it ONCE in visible mode to log in: `venv\\Scripts\\python.exe tiktok_toship_export_raw.py` — a Chrome window opens, log into TikTok, and the saved session will work for scheduled runs again.",
+    "transient_markers": [
+      "Shopify was unreachable for",
+      "Max retries exceeded with url",
+      "ConnectTimeoutError",
+      "ReadTimeoutError",
+      "Temporary failure in name resolution",
+      "getaddrinfo failed"
+    ],
+    "max_transient_retries": 1,
     "what_it_does": "Exports TikTok 'awaiting shipment' orders, matches them to Shopify, looks up shipped tracking in my-fulfilment.com (Nic. Oud), and uploads tracking back to TikTok.",
     "known_issues": [
       "The final upload step sometimes logs 'UPLOAD RESULT: no confirmation detected after final submit' EVEN WHEN THE UPLOAD SUCCEEDED. TikTok's real success screen reads 'Added tracking info for N parcels' and is saved to a screenshot logs/tiktok_upload_result_*.png. If the log shows 'Workflow completed successfully', treat the run as SUCCESS regardless of that warning.",
       "my-fulfilment.com sometimes returns HTTP 500 and/or its session expires; the script already auto-retries and re-logs-in. A few 500 warnings in the log are NORMAL, not a failure.",
-      "If Chrome fails with 'session not created: Chrome instance exited', it is usually a ChromeDriver-vs-Chrome version mismatch or a stale chrome_profile lock. Fix: kill leftover chrome/chromedriver processes, then re-run (webdriver_manager auto-updates the driver)."
+      "If Chrome fails with 'session not created: Chrome instance exited', it is usually a ChromeDriver-vs-Chrome version mismatch or a stale chrome_profile lock. Fix: kill leftover chrome/chromedriver processes, then re-run (webdriver_manager auto-updates the driver).",
+      "A connection/timeout error reaching Shopify or my-fulfilment.com is a NETWORK problem, not a code bug — services/shopify/client.py already retries with backoff. Do NOT 'fix' the script for it; make no change and let the run be retried."
     ]
   }
 }

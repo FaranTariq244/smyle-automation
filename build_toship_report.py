@@ -54,7 +54,11 @@ for b in blocks:
     link = detail.group(1) if detail else ""
     track_no = tracking.group(1) if tracking else ""
 
-    if "NOT FOUND for reference" in txt:
+    if "LOOKUP ERROR for reference" in txt:
+        # The portal never answered, so we know nothing about this order —
+        # don't file it under "not synced yet" like a real not-found.
+        status = "UNKNOWN - my-fulfilment.com lookup failed (will retry next run)"
+    elif "NOT FOUND for reference" in txt:
         status = "Skipped - not found in my-fulfilment.com (not synced there yet)"
     elif tracking:
         status = f"UPLOADED to TikTok (tracking submitted, ref {ref.group(1)}, status {ref.group(2)})"
@@ -152,14 +156,17 @@ uploaded = sum(1 for r in rows if r[4].startswith("UPLOADED"))
 not_ship = sum(1 for r in rows if r[4].startswith("Skipped - not shipped"))
 not_found = sum(1 for r in rows if "not found" in r[4])
 not_synced = sum(1 for r in rows if "not synced to Shopify" in r[4])
+unknown = sum(1 for r in rows if r[4].startswith("UNKNOWN"))
 # SUMMARY line — the supervisor reads this for the Slack report. Keep the
-# format stable: "SUMMARY: processed=.. uploaded=.. pending=.. unmatched=.."
+# format stable: "SUMMARY: processed=.. uploaded=.. pending=.. unmatched=..";
+# unknown=.. is orders whose lookup errored, so their state is genuinely
+# unresolved rather than a benign skip.
 processed = len(rows)
 unmatched = not_found + not_synced
 print(f"SUMMARY: processed={processed} uploaded={uploaded} "
-      f"pending={not_ship} unmatched={unmatched} "
+      f"pending={not_ship} unmatched={unmatched} unknown={unknown} "
       f"(pending=not shipped yet, unmatched={not_found} not in fulfilment + "
-      f"{not_synced} not in Shopify)")
+      f"{not_synced} not in Shopify, unknown={unknown} lookup failed)")
 print(f"Wrote {OUT} with {processed} orders: {uploaded} uploaded, "
       f"{not_ship} not shipped yet, {not_found} not in fulfilment, "
-      f"{not_synced} not in Shopify.")
+      f"{not_synced} not in Shopify, {unknown} lookup failed.")

@@ -41,6 +41,7 @@ Environment toggles:
 import csv
 import logging
 import os
+import re
 import sys
 import time
 from datetime import datetime
@@ -60,6 +61,16 @@ LOG_DIR = PROJECT_ROOT / "logs"
 ORDERS_URL = "https://seller-nl.tiktok.com/order?order_status[]=1&selected_sort=1&tab=to_ship"
 FULFILMENT_ORDERS_URL = "https://www.my-fulfilment.com/orders/"
 SHIP_UPLOAD_URL = "https://seller-nl.tiktok.com/order/seller-shipping/upload?shop_region=NL"
+
+# Seller Center no longer renders the Export control as a <button> holding a
+# single 'Export' text node (it is now a nested element, sometimes a div/span
+# with an icon), so an exact text()-node match on <button> finds nothing.
+# Match the leaf-most clickable element whose *whole* text is 'Export'.
+EXPORT_BTN_XPATH = (
+    "//*[self::button or self::a or self::span or self::div]"
+    "[normalize-space(.)='Export']"
+    "[not(.//*[normalize-space(.)='Export'])]"
+)
 
 # Fulfilment "Shipper" -> TikTok template "Shipping provider name" (must
 # exactly match the template's shipping_provider_name_drop_lis sheet).
@@ -274,7 +285,7 @@ def run_export(driver):
     """
     export_btn = wait_for(
         driver,
-        "//button[.//text()[normalize-space()='Export']]",
+        EXPORT_BTN_XPATH,
         60,
         "Export button on orders page",
     )
@@ -321,8 +332,7 @@ def run_export(driver):
     # The dialog's Export button is the last visible one (the page header
     # also has an Export button behind the drawer overlay).
     buttons = [
-        el for el in driver.find_elements(
-            By.XPATH, "//button[.//text()[normalize-space()='Export']]")
+        el for el in driver.find_elements(By.XPATH, EXPORT_BTN_XPATH)
         if el.is_displayed()
     ]
     if not buttons:
@@ -1265,7 +1275,7 @@ def _handle_combine_dialog(driver, order_id, known_orders):
     anchor = find_by_text(driver, "Continue without combining")
     if anchor is None:
         log.info("No Combine orders dialog (nothing to combine) — continuing.")
-        return
+        return []
 
     # Scope to the dialog before reading order ids: the page behind it is full
     # of 15+ digit product ids, and scraping document.body picks all of them up,
@@ -1326,6 +1336,7 @@ def _handle_combine_dialog(driver, order_id, known_orders):
     log.info("Clicking '%s'.", button_text)
     js_click(driver, btn)
     time.sleep(5)
+    return listed if button_text == "Combine orders and continue" else []
 
 
 def open_add_tracking(driver, order_id, known_orders=()):
@@ -1370,7 +1381,7 @@ def open_add_tracking(driver, order_id, known_orders=()):
     log.info("Clicked 'Add tracking info' for order %s", order_id)
     time.sleep(4)
 
-    _handle_combine_dialog(driver, order_id, known_orders)
+    combined = _handle_combine_dialog(driver, order_id, known_orders)
 
     if not find_visible(driver, "//*[contains(normalize-space(text()), 'Add tracking info')]"):
         log.error("Did not reach the Add tracking info page for %s", order_id)
@@ -1394,6 +1405,11 @@ def open_add_tracking(driver, order_id, known_orders=()):
     # Confirm we opened OUR order. Cheap, and the thing that makes the
     # geometry-based button match safe to rely on.
     page_ids = order_ids_in(driver)
+    # A combined parcel shows "N orders combined" instead of any order id.
+    if not page_ids and find_visible(
+            driver, "//*[contains(normalize-space(text()), 'orders combined')]"):
+        log.info("Add tracking info page shows a combined parcel for %s.", order_id)
+        return set(combined) | {order_id}
     if order_id not in page_ids:
         log.error("Add tracking info page does not list order %s (found %s) — "
                   "wrong row was opened, aborting.", order_id, sorted(set(page_ids))[:5])
@@ -1466,13 +1482,63 @@ def _tracking_rows(driver):
             if not inp.is_displayed():
                 continue
             row = _row_container(driver, inp)
+            if row is not None:
+                rows.append((row, inp, order_ids_in(driver, row)))
+                continue
+            # A combined parcel row shows "N orders combined" and no order id,
+            # so _row_container has nothing to anchor on. It is a real <tr>.
+            row = driver.execute_script("return arguments[0].closest('tr');", inp)
             if row is None:
                 continue
-            ids = order_ids_in(driver, row)
-            rows.append((row, inp, ids))
+            ids = _combined_row_ids(driver, row)
+            if ids is not None:
+                rows.append((row, inp, ids))
         except WebDriverException:
             continue
     return rows
+
+
+def _combined_row_ids(driver, row):
+    """
+    Order ids of a combined parcel row, or None if `row` is not one.
+
+    The ids are only rendered in a tooltip shown while hovering the
+    "N orders combined" label, so hover it and read what appears. Returns []
+    if the tooltip never yields any — the caller must treat that as unknown.
+    """
+    labels = row.find_elements(
+        By.XPATH, ".//span[contains(normalize-space(text()), 'orders combined')]")
+    if not labels:
+        return None
+    label = labels[0]
+    m = re.search(r"(\d+)\s+orders combined", label.text or "")
+    expected = int(m.group(1)) if m else None
+
+    # The tooltip renders in a portal outside the row, so diff page-level ids
+    # before and after hovering rather than searching inside the row.
+    before = set(order_ids_in(driver))
+    ids = []
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        ActionChains(driver).move_to_element(label).perform()
+        time.sleep(1)
+        ids = [i for i in order_ids_in(driver) if i not in before]
+        if ids and (expected is None or len(ids) >= expected):
+            break
+    try:
+        ActionChains(driver).move_by_offset(0, 200).perform()
+    except WebDriverException:
+        pass
+    log.info("  Combined parcel row holds order(s): %s", ", ".join(ids) or "?")
+    return ids
+
+
+def _row_is_combined(row):
+    try:
+        return bool(row.find_elements(
+            By.XPATH, ".//span[contains(normalize-space(text()), 'orders combined')]"))
+    except WebDriverException:
+        return False
 
 
 class UnknownParcelOrder(RuntimeError):
@@ -1507,10 +1573,23 @@ def fill_tracking_page(driver, by_order, fallback):
             raise UnknownParcelOrder(
                 f"parcel row {ids} has no tracking of its own — refusing to "
                 f"submit {fallback['tracking']} against it")
+        # A combined parcel puts one tracking number on every order in it, so
+        # each of them must be one we have tracking for — and we must know
+        # which orders they are.
+        if _row_is_combined(_row):
+            unknown = [i for i in ids if i not in by_order]
+            if not ids or unknown:
+                raise UnknownParcelOrder(
+                    f"combined parcel {ids or '(order ids unreadable)'} includes "
+                    f"order(s) without tracking of their own {unknown} — refusing "
+                    f"to submit {fallback['tracking']} against it")
 
     filled = set()
     for row, inp, ids in rows:
-        shipment = next((by_order[i] for i in ids if i in by_order), None) or fallback
+        if fallback["order_id"] in ids:
+            shipment = fallback
+        else:
+            shipment = next((by_order[i] for i in ids if i in by_order), None) or fallback
         inp.clear()
         inp.send_keys(shipment["tracking"])
         log.info("    order(s) %s -> tracking %s", ids or "?", shipment["tracking"])
@@ -1588,11 +1667,14 @@ def submit_tracking_via_ui(driver, shipments, dry_run=False):
         log.info("Order %s: tracking %s via %s",
                  order_id, shipment["tracking"], shipment["provider"])
         try:
-            if not open_add_tracking(driver, order_id, known_orders=set(by_order)):
+            opened = open_add_tracking(driver, order_id, known_orders=set(by_order))
+            if not opened:
                 failed.append(order_id)
                 continue
             try:
                 covered = fill_tracking_page(driver, by_order, shipment)
+                if isinstance(opened, set):
+                    covered = set(covered) | (opened & set(by_order))
             except UnknownParcelOrder as exc:
                 log.warning("Order %s: skipped without submitting — %s. "
                             "It will be retried once the other order(s) ship.",

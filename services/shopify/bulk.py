@@ -105,6 +105,11 @@ def fetch_by_names(names: Iterable[str], fields: str,
     says carry a tracking number.
     """
     clean = [str(n).lstrip("#").strip() for n in names if str(n).strip()]
+    # GOTCHA: a portal reference like "#SMYLE144248 zk" turns into
+    # `name:SMYLE144248 zk`, and the stray "zk" becomes a required free-text
+    # term that empties the WHOLE batch of 40. Shopify order names never
+    # contain whitespace, so such references can't match anyway — drop them.
+    clean = [n for n in clean if not any(ch.isspace() for ch in n)]
     if not clean:
         return {}
 

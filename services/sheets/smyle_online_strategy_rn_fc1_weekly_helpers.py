@@ -24,6 +24,7 @@ import gspread
 from google.oauth2.service_account import Credentials
 
 from config_store import get_setting
+from services.sheets.client import RetryingHTTPClient
 
 
 SCOPES = [
@@ -51,7 +52,7 @@ def _gspread_client() -> gspread.Client:
         creds = Credentials.from_service_account_info(info, scopes=SCOPES)
     else:
         creds = Credentials.from_service_account_file("auth.json", scopes=SCOPES)
-    return gspread.authorize(creds)
+    return gspread.authorize(creds, http_client=RetryingHTTPClient)
 
 
 SETTING_KEY = "SMYLE_ONLINE_STRATEGY_RN_FC1_WEEKLY_SHEET_URL"
@@ -156,14 +157,18 @@ def col_index_to_letter(col_idx: int) -> str:
     return result
 
 
-def _find_month_zone(month_row: List[str], month_idx: int) -> Tuple[int, int, int]:
+def _find_month_zone(month_row: List[str], month_idx: int,
+                     row_len: int = 0) -> Tuple[int, int, int]:
     """Return (header_col, zone_start, zone_end) - all 1-based, inclusive.
 
     - header_col is the column of the month label itself (e.g. APR).
     - zone_start is the first column AFTER the month label (weeks start here;
       the month-header column itself is never used for weeks).
-    - zone_end is the column just before the next month header, or the end
-      of the row if none.
+    - zone_end is the column just before the next month header. For the
+      last month in row 3 (no header after it) it runs to the end of the
+      weekly row — pass that row's length as row_len. Row 3 itself ends at
+      the month label, so using its length alone gives an empty zone and
+      every week of that month lands in the same column.
     """
     target_abbr = MONTH_ABBR[month_idx].lower()
     target_full = MONTH_FULL[month_idx].lower()
@@ -185,7 +190,7 @@ def _find_month_zone(month_row: List[str], month_idx: int) -> Tuple[int, int, in
     known_months = set(
         [m.lower() for m in MONTH_ABBR[1:]] + [m.lower() for m in MONTH_FULL[1:]]
     )
-    end = len(month_row)  # default: to end of row
+    end = max(len(month_row), row_len)  # default: to end of row
     for i in range(header_col + 1, len(month_row) + 1):
         val = (month_row[i - 1] or "").strip().lower()
         if val and val != target_abbr and val != target_full and val in known_months:
@@ -346,7 +351,7 @@ def find_or_create_week_column(
     month_row = worksheet.row_values(MONTH_HEADER_ROW)
     week_row = worksheet.row_values(week_header_row)
 
-    header_col, zone_start, zone_end = _find_month_zone(month_row, month)
+    header_col, zone_start, zone_end = _find_month_zone(month_row, month, len(week_row))
 
     # Pad week_row so index math stays simple.
     if len(week_row) < zone_end:

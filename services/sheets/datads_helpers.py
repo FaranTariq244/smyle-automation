@@ -16,6 +16,7 @@ from datetime import datetime
 import gspread
 from google.oauth2.service_account import Credentials
 from config_store import get_setting
+from services.sheets.client import RetryingHTTPClient
 
 SCOPES = [
     "https://spreadsheets.google.com/feeds",
@@ -159,7 +160,7 @@ def _get_gspread_client():
         creds = Credentials.from_service_account_info(info, scopes=SCOPES)
     else:
         creds = Credentials.from_service_account_file("auth.json", scopes=SCOPES)
-    return gspread.authorize(creds)
+    return gspread.authorize(creds, http_client=RetryingHTTPClient)
 
 
 def get_datads_spreadsheet():
